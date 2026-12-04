@@ -67,12 +67,46 @@
 
   <div class="card">
     <h2 style="margin-top:0">3. 按单号报成交（允许部分）</h2>
-    <form method="post" action="{{ url_for('api_report_trade').replace('/api','/web') }}">
-      <label>单号</label><input name="order_id" type="number" min="1" required>
-      <label>买家账户</label><input name="buyer_id" required>
+    {% if trade_error %}
+      <div class="flash error" style="margin:0 0 10px">报成交被拒：{{ trade_error }}</div>
+    {% endif %}
+    {% if trade_receipt %}
+      <div class="flash ok" style="margin:0 0 10px" role="status">
+        {% if trade_receipt.idempotent %}
+          <strong>重复提交已忽略，未重复入账。</strong>
+        {% else %}
+          <strong>报成交已入账。</strong>
+        {% endif %}
+        原成交号 <strong>#{{ trade_receipt.trade_id }}</strong>
+        （单号 {{ trade_receipt.order_id }}，买家 {{ trade_receipt.buyer_id }}，
+        {{ trade_receipt.qty }} 份{{ trade_receipt.side|yesno_zh }}）；
+        该笔入账后卖单余量 <strong>{{ trade_receipt.remaining_qty }}</strong> 份，
+        单据状态 {{ trade_receipt.order_status|yesno_zh }}。
+        <div class="muted" style="margin-top:4px">表单号 {{ trade_receipt.report_no }}
+          已留档；同一张表单再提交仍回显此回执，卖单全成、定局或重启后也可凭此号重取。</div>
+      </div>
+    {% endif %}
+    <form method="post" action="{{ url_for('web_report_trade') }}" class="lock-submit">
+      <input type="hidden" name="report_no" value="{{ trade_form.report_no }}">
+      {# 同一表单号的兼容别名：外部脚本按 request_no/form_id 等名称取令牌也能对上同一幂等键 #}
+      <input type="hidden" name="request_no" value="{{ trade_form.report_no }}">
+      <input type="hidden" name="form_id" value="{{ trade_form.report_no }}">
+      <label>本表表单号（打开总览时自动签发；同一张表单多次提交只成交一次）</label>
+      <div class="muted" style="font-family:ui-monospace,Menlo,monospace;word-break:break-all">
+        {{ trade_form.report_no }}
+      </div>
+      <label>单号</label>
+      <input name="order_id" type="number" min="1" required value="{{ trade_form.order_id }}">
+      <label>买家账户</label>
+      <input name="buyer_id" required value="{{ trade_form.buyer_id }}">
       <label>本次成交份数</label>
-      <input name="qty" type="number" min="1" value="1" required>
+      <input name="qty" type="number" min="1" value="{{ trade_form.qty or '1' }}" required>
       <button type="submit">报成交</button>
+      <p class="muted" style="margin-bottom:0">
+        同一张表单（同一表单号）即使同时送达也只入账一笔；同内容重送显示原成交号与
+        入账后余量，已入账后改内容重送将被拒收；首次失败账面不变，可更正后用本表再报。
+        分别打开的两张表单表单号不同，填得一样且当时余量够，也会各记一笔。
+      </p>
     </form>
   </div>
 
@@ -115,4 +149,19 @@
   </tr>
   {% else %}<tr><td colspan="6" class="muted">暂无账户</td></tr>{% endfor %}
 </table>
+
+<script>
+// 防连点：表单通过浏览器校验后立即禁用提交按钮，避免一次点击/回车产生
+// 两个并发 POST。服务端 report_no 幂等是最终保证，这里只是减少重复请求。
+document.addEventListener("submit", function (ev) {
+  var form = ev.target;
+  if (!form.classList || !form.classList.contains("lock-submit")) return;
+  var btn = form.querySelector('button[type="submit"]');
+  if (btn && !btn.disabled) {
+    btn.disabled = true;
+    btn.dataset.originalText = btn.textContent;
+    btn.textContent = "已提交，处理中…";
+  }
+});
+</script>
 {% endblock %}

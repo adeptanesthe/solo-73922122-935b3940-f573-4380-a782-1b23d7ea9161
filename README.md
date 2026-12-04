@@ -32,6 +32,9 @@ gunicorn --bind 127.0.0.1:8000 --workers 1 --threads 16 wsgi:app
 | 每锁 1 枚抵押币得 1 份是票 + 1 份否票 | `services.lock_coins`，只铸造票、不记自由币；抵押币由总账托管口径核对 |
 | 网页挂卖单锁票、撤余单解锁 | 挂单把 `free_qty` 转入 `locked_qty`；撤单把未成交余量转回 |
 | 按单号报成交、允许部分成交 | `services.report_trade`，校验余量，卖家锁票转出、买家自由持票增加 |
+| 网页同一张报成交表单只成交一次 | 总览页表单渲染时签发唯一 `report_no` 隐藏域；`trade_reports` 回执账按表单号幂等：同号同内容重送返回原成交号与**该笔入账后的卖单余量快照**，同号改内容 409 拒收；首次失败随事务回滚、令牌不被占用，可更正再报。两个分别打开的表单令牌不同，内容相同也各记一笔 |
+| 报成交回执可重取 | `GET /api/trade-reports/<report_no>`；卖单全成、市场定局、服务重启后仍可查（回执持久化在 SQLite，旧卷仅新增 `trade_reports` 表，原数据续用） |
+| 原报成交 API 老用法不变 | `POST /api/trades` 不带 `report_no` 时每次调用都记一笔新成交，可连报两笔相同的有效成交；带 `report_no`（或 `request_no`/`form_id`/`X-Idempotency-Key` 等别名）时才启用表单幂等 |
 | 确认结果与报成交按入账先后生效 | 所有写操作走进程写锁 + SQLite `BEGIN IMMEDIATE` 串行入账，`events.seq` 记录次序 |
 | 结果只能定一次 | `market.winning_side` 为空才可确认，重复确认返回 409 |
 | 确认后停止挂单/报成交 | 两个入口均先检查市场状态 |
@@ -42,7 +45,7 @@ gunicorn --bind 127.0.0.1:8000 --workers 1 --threads 16 wsgi:app
 
 ## 页面
 
-- `/` 总览与操作区（开户/锁入/挂单/撤单/报成交/确认结果/兑付）
+- `/` 总览与操作区（开户/锁入/挂单/撤单/报成交/确认结果/兑付）。报成交卡片的每张表单自带 `report_no`：提交后页内直接显示成交号与入账后余量；同表重送回显原回执，改内容被拒，首次失败保留已填内容与同一表单号可更正再报；按钮提交后立即禁用防连点，服务端幂等是最终保证。
 - `/accounts` 按户核对：自由抵押币、托管币、是/否票自由与锁定份数、可兑份数
 - `/accounts/<id>` 单户票仓与兑付回执
 - `/orders`、`/orders/<id>` 挂单列表（分页、按状态筛选）与成交明细
@@ -56,7 +59,8 @@ gunicorn --bind 127.0.0.1:8000 --workers 1 --threads 16 wsgi:app
 | POST | `/api/lock` | 锁入抵押币（`account_id, amount`） |
 | POST | `/api/orders` | 挂卖单（`seller_id, side=yes/no, qty`） |
 | POST | `/api/orders/<id>/cancel` | 撤销余单 |
-| POST | `/api/trades` | 报成交（`order_id, buyer_id, qty`，可部分） |
+| POST | `/api/trades` | 报成交（`order_id, buyer_id, qty`，可部分）；可选 `report_no` 表单号启用幂等 |
+| GET | `/api/trade-reports/<report_no>` | 按表单号取报成交原回执（原成交号、入账后余量快照），终态/重启后可查 |
 | POST | `/api/resolve` | 确认结果（`winning_side`，仅一次） |
 | POST | `/api/redeem` | 兑付（`account_id, request_no, side, qty`） |
 | GET | `/api/accounts/<id>`、`/api/orders`、`/api/orders/<id>`、`/api/health` | 查询/账实核对 |
@@ -66,11 +70,17 @@ gunicorn --bind 127.0.0.1:8000 --workers 1 --threads 16 wsgi:app
 ```bash
 # 端到端（36 项：部分成交、确认结果、兑付重送/改内容拒收、守恒核对等）
 PM_BASE_URL=http://127.0.0.1:8000 python3 -I scripts/selftest.py
+# 报成交表单幂等（41 项：同表连发/8 并发只一笔、重送回显原成交号与余量快照、
+# 改内容 409、首次失败可更正、两张独立表单各记一笔、全成/定局后可重取、
+# 无令牌 API 连报两笔相同成交）
+PM_BASE_URL=http://127.0.0.1:8000 python3 -I scripts/trade_idempotency_test.py
 # 并发（串行化不超卖、结果确认只生效一次、同号并发兑付只出账一次）
 PM_BASE_URL=http://127.0.0.1:8000 python3 -I scripts/concurrency_test.py
 ```
 
 ## 数据模型（SQLite）
 
-`accounts / balances / tickets / sell_orders / trades / redemptions / market / events`，
+`accounts / balances / tickets / sell_orders / trades / trade_reports / redemptions / market / events`，
 建表语句见 `app/db.py`。所有写操作同时追加一条 `events` 流水，便于审计与回放核对。
+`trade_reports` 是报成交表单的幂等回执账（表单号主键 + 内容指纹 + 原成交号 +
+入账后余量快照），对旧库仅 `CREATE TABLE IF NOT EXISTS` 新增，旧 SQLite 卷可直接续用。

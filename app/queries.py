@@ -254,6 +254,19 @@ def get_redemption(account_id: str, request_no: str) -> dict | None:
         return dict(row) if row else None
 
 
+def get_trade_report(report_no: str) -> dict | None:
+    """按表单号取报成交原回执（含该笔入账后的卖单余量快照）。
+
+    卖单全成、市场定局或服务重启后仍可查——回执是 trade_reports 里的
+    持久化记录，不依赖卖单当前状态。
+    """
+    with read_tx() as conn:
+        row = conn.execute(
+            "SELECT * FROM trade_reports WHERE report_no = ?", (report_no,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
 def verify_invariants() -> dict:
     """核对总账不变量（自测与页面展示共用）。"""
     with read_tx() as conn:

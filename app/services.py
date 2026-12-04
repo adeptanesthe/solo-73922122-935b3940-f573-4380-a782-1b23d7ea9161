@@ -182,12 +182,58 @@ def cancel_sell_order(conn: sqlite3.Connection, order_id: int) -> dict:
             "event_seq": seq}
 
 
+def _trade_receipt_from_row(row: sqlite3.Row, *, idempotent: bool) -> dict:
+    """从 trade_reports 回执账还原报成交结果（重送/重启后重取都走这里）。"""
+    return {"report_no": row["report_no"],
+            "trade_id": row["trade_id"], "order_id": row["order_id"],
+            "seller_id": row["seller_id"], "buyer_id": row["buyer_id"],
+            "side": row["side"], "qty": row["qty"],
+            "remaining_qty": row["remaining_qty"],
+            "order_status": row["order_status"], "event_seq": row["event_seq"],
+            "idempotent": idempotent}
+
+
 def report_trade(
-    conn: sqlite3.Connection, order_id: int, buyer_id: str, qty: int
+    conn: sqlite3.Connection, order_id: int, buyer_id: str, qty: int,
+    report_no: str | None = None,
 ) -> dict:
-    """按单号报成交：允许部分成交，锁定票转给买家。"""
+    """按单号报成交：允许部分成交，锁定票转给买家。
+
+    幂等规则（与兑付的请求号幂等同款，但键是“表单实例号”而非内容指纹）：
+    - 传入 report_no（网页每张报成交表单渲染时签发的唯一令牌）时，
+      同一 report_no 同内容重送一律返回首次入账的原回执（原成交号 +
+      该笔入账后的卖单余量快照），不再动账；改内容重送 409 拒收。
+      回执在成交同一事务内落 trade_reports，首次失败则随事务回滚，
+      令牌不被污染，原表单更正后可用同一 report_no 再报。
+    - 不传 report_no（原 JSON API 的老用法）时保持原语义：每次调用都
+      记一笔新成交，因此两张分别打开、内容相同的表单（各自不同令牌）
+      以及 API 连报两笔相同有效成交都能各记一笔。
+    """
     order_id = _parse_int(order_id, "单号")
     qty = _parse_int(qty, "成交份数", minimum=1)
+    buyer_id = str(buyer_id or "").strip()
+    if not buyer_id:
+        raise ServiceError("买家账户不能为空")
+    report_no = str(report_no or "").strip() or None
+
+    # 内容指纹只规范化业务字段；令牌本身不参与指纹（同令牌必须比对同内容）。
+    content = {"order_id": order_id, "buyer_id": buyer_id, "qty": qty}
+    content_hash = _canonical_hash(content)
+
+    if report_no is not None:
+        existing = conn.execute(
+            "SELECT * FROM trade_reports WHERE report_no = ?", (report_no,)
+        ).fetchone()
+        if existing is not None:
+            if existing["content_hash"] != content_hash:
+                raise ServiceError(
+                    f"该报成交表单（表单号 {report_no}）已入账为成交 #"
+                    f"{existing['trade_id']}，本次内容（单号/买家/份数）与原表单"
+                    "不一致，已拒收；原成交回执与账面均不被覆盖", 409,
+                )
+            # 终态（卖单全成、市场定局）或服务重启后，仍凭回执账返回原回执。
+            return _trade_receipt_from_row(existing, idempotent=True)
+
     _ensure_account(conn, buyer_id)
     order = conn.execute(
         "SELECT * FROM sell_orders WHERE order_id = ?", (order_id,)
@@ -206,6 +252,7 @@ def report_trade(
 
     new_filled = order["qty_filled"] + qty
     new_status = "filled" if new_filled >= order["qty_total"] else "open"
+    new_remaining = remaining - qty
     conn.execute(
         "UPDATE sell_orders SET qty_filled = ?, status = ? WHERE order_id = ?",
         (new_filled, new_status, order_id),
@@ -225,13 +272,29 @@ def report_trade(
         {"trade_id": trade_id, "order_id": order_id,
          "seller_id": order["seller_id"], "buyer_id": buyer_id,
          "side": order["side"], "qty": qty,
-         "remaining_qty": remaining - qty},
+         "remaining_qty": new_remaining,
+         "report_no": report_no},
     )
-    return {"trade_id": trade_id, "order_id": order_id,
-            "seller_id": order["seller_id"], "buyer_id": buyer_id,
-            "side": order["side"], "qty": qty,
-            "remaining_qty": remaining - qty, "order_status": new_status,
-            "event_seq": seq}
+    result = {"trade_id": trade_id, "order_id": order_id,
+              "seller_id": order["seller_id"], "buyer_id": buyer_id,
+              "side": order["side"], "qty": qty,
+              "remaining_qty": new_remaining, "order_status": new_status,
+              "event_seq": seq, "idempotent": False}
+
+    if report_no is not None:
+        # 与成交/票仓/流水同一事务：任何一步失败整体回滚，令牌不会留下半截回执。
+        conn.execute(
+            """
+            INSERT INTO trade_reports
+                (report_no, order_id, seller_id, buyer_id, side, qty,
+                 content_hash, trade_id, remaining_qty, order_status, event_seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (report_no, order_id, order["seller_id"], buyer_id, order["side"],
+             qty, content_hash, trade_id, new_remaining, new_status, seq),
+        )
+        result["report_no"] = report_no
+    return result
 
 
 # ---------- 确认结果 ----------

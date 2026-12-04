@@ -1,6 +1,8 @@
 """Flask 路由：网页表单 + 同功能的 JSON API（自测脚本走 API）。"""
 from __future__ import annotations
 
+from uuid import uuid4
+
 from flask import (Blueprint, Flask, abort, flash, jsonify, redirect,
                    render_template, request, url_for)
 
@@ -9,6 +11,13 @@ from .db import init_db, write_tx
 from .errors import ServiceError
 
 api = Blueprint("api", __name__, url_prefix="/api")
+
+# 报成交表单实例号的可接受字段名：网页隐藏域用 report_no；
+# 同时兼容 request_no / form_id 等常见命名与幂等头，方便外部脚本按
+# 各自习惯携带“同一张表单”的身份。
+TRADE_KEY_FIELDS = ("report_no", "trade_report_no", "trade_request_no",
+                    "form_no", "form_id", "form_token", "client_token",
+                    "idempotency_key", "request_no")
 
 
 def _payload() -> dict:
@@ -22,6 +31,37 @@ def _payload() -> dict:
 
 def _want_json() -> bool:
     return request.is_json or request.path.startswith("/api/")
+
+
+def _trade_key(p: dict) -> str | None:
+    """从请求体/头中取报成交表单实例号；没有则返回 None（走原 API 语义）。"""
+    for name in TRADE_KEY_FIELDS:
+        value = p.get(name)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    header_key = request.headers.get("X-Idempotency-Key")
+    if header_key and header_key.strip():
+        return header_key.strip()
+    return None
+
+
+def _new_trade_form() -> dict:
+    """每张总览页报成交表单的实例令牌（一次 GET 一张新表单）。"""
+    return {"report_no": f"tr_{uuid4().hex}", "order_id": "",
+            "buyer_id": "", "qty": "1"}
+
+
+def _dashboard_context(trade_form: dict | None = None,
+                       trade_receipt: dict | None = None,
+                       trade_error: str | None = None) -> dict:
+    return {
+        "market": queries.get_market(),
+        "accounts": queries.list_accounts()[:20],
+        "invariants": queries.verify_invariants(),
+        "trade_form": trade_form if trade_form is not None else _new_trade_form(),
+        "trade_receipt": trade_receipt,
+        "trade_error": trade_error,
+    }
 
 
 def _handle(callable_, *args):
@@ -69,7 +109,16 @@ def api_cancel_order(order_id):
 def api_report_trade():
     p = _payload()
     return _handle(services.report_trade,
-                   p.get("order_id"), p.get("buyer_id"), p.get("qty"))
+                   p.get("order_id"), p.get("buyer_id"), p.get("qty"),
+                   _trade_key(p))
+
+
+@api.get("/trade-reports/<report_no>")
+def api_trade_report(report_no):
+    data = queries.get_trade_report(report_no)
+    if data is None:
+        return jsonify({"error": "报成交表单号不存在，或该表单首次提交未成功入账"}), 404
+    return jsonify({"ok": True, "data": data})
 
 
 @api.post("/resolve")
@@ -116,11 +165,47 @@ def api_health():
 # ---------------- 网页 ----------------
 
 def page_dashboard():
+    return render_template("dashboard.html", **_dashboard_context())
+
+
+def web_report_trade():
+    """总览页“按单号报成交”表单的专用入口。
+
+    表单自带 report_no（每张表单一个）：同表重送由服务层幂等返回原回执；
+    网页直接在总览页渲染回执/错误并保留原表单内容与同一令牌，失败后可
+    当场更正再报，无需重新打开表单。
+    """
+    p = _payload()
+    key = _trade_key(p)
+    form_state = {
+        "report_no": key or _new_trade_form()["report_no"],
+        "order_id": p.get("order_id") or "",
+        "buyer_id": p.get("buyer_id") or "",
+        "qty": p.get("qty") or "1",
+    }
+    try:
+        with write_tx() as conn:
+            result = services.report_trade(
+                conn, p.get("order_id"), p.get("buyer_id"), p.get("qty"),
+                report_no=key,
+            )
+    except ServiceError as exc:
+        if _want_json():
+            return jsonify({"error": exc.message}), exc.code
+        # 首次提交失败：事务已回滚、账面照旧，令牌未留回执；
+        # 保留用户已填内容与同一表单号，更正后可直接再报。
+        return render_template(
+            "dashboard.html",
+            **_dashboard_context(trade_form=form_state, trade_error=exc.message),
+        ), exc.code
+
+    if _want_json():
+        return jsonify({"ok": True, "data": result})
+    # 网页表单：在总览页内直接展示本次/原回执（含原成交号与入账后余量），
+    # 表单仍保留同一令牌，再次点击即走幂等重送。
     return render_template(
         "dashboard.html",
-        market=queries.get_market(),
-        accounts=queries.list_accounts()[:20],
-        invariants=queries.verify_invariants(),
+        **_dashboard_context(trade_form=form_state, trade_receipt=result),
     )
 
 
@@ -181,7 +266,7 @@ def create_app() -> Flask:
     app.add_url_rule("/web/orders", view_func=api_place_order, methods=["POST"])
     app.add_url_rule("/web/orders/<int:order_id>/cancel",
                      view_func=api_cancel_order, methods=["POST"])
-    app.add_url_rule("/web/trades", view_func=api_report_trade, methods=["POST"])
+    app.add_url_rule("/web/trades", view_func=web_report_trade, methods=["POST"])
     app.add_url_rule("/web/resolve", view_func=api_resolve, methods=["POST"])
     app.add_url_rule("/web/redeem", view_func=api_redeem, methods=["POST"])
 

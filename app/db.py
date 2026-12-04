@@ -90,9 +90,30 @@ CREATE TABLE IF NOT EXISTS redemptions (
     UNIQUE (account_id, request_no)
 );
 
+-- 网页报成交的“表单实例回执”幂等账：每张总览页报成交表单在渲染时获得一个
+-- 唯一 report_no（隐藏域）。同一张表单（同一 report_no）无论重送多少次、是否
+-- 同时送达，都只入账一笔；同内容重送回显原成交号与该笔入账后的卖单余量，
+-- 改内容重送拒收。旧库升级时仅新建本表，不动既有表与数据（旧 SQLite 卷可续用）。
+CREATE TABLE IF NOT EXISTS trade_reports (
+    report_no     TEXT PRIMARY KEY,
+    order_id      INTEGER NOT NULL REFERENCES sell_orders(order_id),
+    seller_id     TEXT NOT NULL REFERENCES accounts(account_id),
+    buyer_id      TEXT NOT NULL REFERENCES accounts(account_id),
+    side          TEXT NOT NULL CHECK (side IN ('yes','no')),
+    qty           INTEGER NOT NULL CHECK (qty > 0),
+    content_hash  TEXT NOT NULL,
+    trade_id      INTEGER NOT NULL REFERENCES trades(trade_id),
+    remaining_qty INTEGER NOT NULL CHECK (remaining_qty >= 0),
+    order_status  TEXT NOT NULL,
+    event_seq     INTEGER NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_orders_status ON sell_orders(status);
 CREATE INDEX IF NOT EXISTS idx_trades_order ON trades(order_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_account ON tickets(account_id);
+CREATE INDEX IF NOT EXISTS idx_trade_reports_order ON trade_reports(order_id);
+CREATE INDEX IF NOT EXISTS idx_trade_reports_trade ON trade_reports(trade_id);
 """
 
 _write_lock = threading.Lock()
